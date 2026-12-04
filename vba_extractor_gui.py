@@ -26,6 +26,7 @@ import olefile
 from oletools.olevba import VBA_Parser
 import msoffcrypto
 from msoffcrypto.exceptions import InvalidKeyError
+from msoffcrypto.format.ooxml import OOXMLFile
 
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -139,10 +140,10 @@ def decrypt_office_file(file_path: Path, password: str) -> bytes:
     """
     with open(file_path, "rb") as f:
         office_file = msoffcrypto.OfficeFile(f)
-        try:
+        if isinstance(office_file, OOXMLFile):
             office_file.load_key(password=password, verify_password=True)
-        except TypeError:
-            # Xls97File 等 verify_password 引数を持たない形式への対応（内部で検証される）
+        else:
+            # Xls97File 等の旧形式は load_key 内部で自動的にパスワード検証が行われる
             office_file.load_key(password=password)
         out_buf = io.BytesIO()
         office_file.decrypt(out_buf)
