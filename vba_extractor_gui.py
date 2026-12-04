@@ -4,13 +4,14 @@
 Excel VBA & UserForm Extractor (統合・最適化版)
 - Excel本体不要・OLE2 / OOXML 完全解析
 - 単一スクリプト完結 / 高速化・スレッド安全性担保
-- パスワード保護（暗号化）ブックの高速事前検知
+- パスワード保護（暗号化）ブックのメモリ上復号・VBA抽出対応
 - 日本語Shift_JIS (CP932) 自動判定＆文字化け自動復元
 - 詳細進行状況表示
 """
 
 import sys
 import os
+import io
 import zipfile
 import re
 import json
@@ -19,11 +20,12 @@ import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Tuple, Set, Literal
+from typing import Dict, List, Any, Optional, Tuple, Set, Literal, Union
 
 import olefile
 from oletools.olevba import VBA_Parser
 import msoffcrypto
+from msoffcrypto.exceptions import InvalidKeyError
 
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -118,6 +120,9 @@ def safe_filename(name: str, fallback: str = "component") -> str:
     cleaned = RE_FILENAME_SANITIZE.sub("_", name).strip(". _")
     return cleaned if cleaned else fallback
 
+# Excel内部の標準保護用デフォルト暗号化キー
+VELVET_SWEATSHOP_PASSWORD = "VelvetSweatshop"
+
 def is_file_encrypted(file_path: Path) -> bool:
     """Excelファイルがパスワード保護・暗号化されているかを高速事前検知"""
     try:
@@ -126,6 +131,22 @@ def is_file_encrypted(file_path: Path) -> bool:
             return office_file.is_encrypted()
     except Exception:
         return False
+
+def decrypt_office_file(file_path: Path, password: str) -> bytes:
+    """
+    暗号化されたExcelファイルをメモリ上で復号してバイト列を返す（ディスクへの平文ブック出力なし）。
+    パスワード不一致時は InvalidKeyError を送出。
+    """
+    with open(file_path, "rb") as f:
+        office_file = msoffcrypto.OfficeFile(f)
+        try:
+            office_file.load_key(password=password, verify_password=True)
+        except TypeError:
+            # Xls97File 等 verify_password 引数を持たない形式への対応（内部で検証される）
+            office_file.load_key(password=password)
+        out_buf = io.BytesIO()
+        office_file.decrypt(out_buf)
+        return out_buf.getvalue()
 
 def smart_decode_vba(vba_code: Any, raw_bytes: Optional[bytes] = None) -> str:
     """
@@ -182,10 +203,13 @@ def smart_decode_vba(vba_code: Any, raw_bytes: Optional[bytes] = None) -> str:
 
     return "" if vba_code is None else str(vba_code)
 
-def extract_vba_bin_from_zip(file_path: Path) -> Optional[bytes]:
-    """ZIPコンテナ(.xlsm / .xlsb)から vbaProject.bin を高速抽出（大文字小文字対応）"""
+def extract_vba_bin_from_zip(source: Union[Path, bytes, io.BytesIO]) -> Optional[bytes]:
+    """ZIPコンテナ(.xlsm / .xlsb または復号済みバイト列)から vbaProject.bin を高速抽出（大文字小文字対応）"""
     try:
-        with zipfile.ZipFile(file_path, "r") as z:
+        zip_input: Union[Path, io.BytesIO] = (
+            io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
+        )
+        with zipfile.ZipFile(zip_input, "r") as z:
             name_map = {name.lower(): name for name in z.namelist()}
             for target in ["xl/vbaproject.bin", "vbaproject.bin"]:
                 if target in name_map:
@@ -379,10 +403,187 @@ class CTkDnD(ctk.CTk, TkinterDnD.DnDWrapper):
         super().__init__(*args, **kwargs)
         self.TkdndVersion = TkinterDnD._require(self)
 
+class PasswordPromptDialog(ctk.CTkToplevel):
+    """暗号化Excelファイルのパスワード入力用モーダルダイアログ"""
+    def __init__(
+        self,
+        parent: ctk.CTk,
+        file_name: str,
+        error_message: str = "",
+        allow_skip_all: bool = False
+    ):
+        super().__init__(parent)
+        self.title("パスワード保護の解除")
+        self.geometry("480x290")
+        self.resizable(False, False)
+        self.configure(fg_color="#242424")
+        self.transient(parent)
+
+        self.result: Dict[str, Any] = {
+            "action": "skip",
+            "password": "",
+            "apply_to_all": True
+        }
+
+        # 親ウィンドウ中央に配置
+        self.update_idletasks()
+        try:
+            px = parent.winfo_rootx() + (parent.winfo_width() - 480) // 2
+            py = parent.winfo_rooty() + (parent.winfo_height() - 290) // 2
+            self.geometry(f"480x290+{max(0, px)}+{max(0, py)}")
+        except Exception:
+            pass
+
+        lbl_header = ctk.CTkLabel(
+            self,
+            text="🔒 パスワード保護されたファイルです",
+            font=ui_font(size=15, weight="bold"),
+            anchor="w"
+        )
+        lbl_header.pack(fill="x", padx=20, pady=(16, 4))
+
+        lbl_file = ctk.CTkLabel(
+            self,
+            text=f"対象: {file_name}",
+            font=ui_font(size=12, weight="bold"),
+            text_color="#90CAF9",
+            anchor="w"
+        )
+        lbl_file.pack(fill="x", padx=20, pady=(0, 6))
+
+        if error_message:
+            lbl_err = ctk.CTkLabel(
+                self,
+                text=f"⚠ {error_message}",
+                font=ui_font(size=11, weight="bold"),
+                text_color="#FF6B6B",
+                anchor="w"
+            )
+            lbl_err.pack(fill="x", padx=20, pady=(0, 6))
+        else:
+            lbl_desc = ctk.CTkLabel(
+                self,
+                text="読み取りパスワードを入力してください（メモリ上で復号しVBAのみ抽出します）",
+                font=ui_font(size=11),
+                text_color="gray",
+                anchor="w"
+            )
+            lbl_desc.pack(fill="x", padx=20, pady=(0, 6))
+
+        self.entry_pw = ctk.CTkEntry(
+            self,
+            font=ui_font(size=13),
+            height=34,
+            show="●",
+            placeholder_text="パスワードを入力..."
+        )
+        self.entry_pw.pack(fill="x", padx=20, pady=(2, 8))
+        self.entry_pw.bind("<Return>", lambda _e: self._on_submit())
+        self.bind("<Escape>", lambda _e: self._on_skip())
+
+        frame_opts = ctk.CTkFrame(self, fg_color="transparent")
+        frame_opts.pack(fill="x", padx=20, pady=(0, 12))
+
+        self.var_show = tk.BooleanVar(value=False)
+        chk_show = ctk.CTkCheckBox(
+            frame_opts,
+            text="パスワードを表示",
+            variable=self.var_show,
+            font=ui_font(size=11),
+            checkbox_width=18,
+            checkbox_height=18,
+            command=self._toggle_show
+        )
+        chk_show.pack(side="left", padx=(0, 16))
+
+        self.var_apply_all = tk.BooleanVar(value=True)
+        chk_apply_all = ctk.CTkCheckBox(
+            frame_opts,
+            text="以降の暗号化ファイルにも試す",
+            variable=self.var_apply_all,
+            font=ui_font(size=11),
+            checkbox_width=18,
+            checkbox_height=18
+        )
+        chk_apply_all.pack(side="left")
+
+        frame_btns = ctk.CTkFrame(self, fg_color="transparent")
+        frame_btns.pack(fill="x", padx=20, pady=(4, 16))
+
+        btn_submit = ctk.CTkButton(
+            frame_btns,
+            text="解除して抽出",
+            font=ui_font(size=12, weight="bold"),
+            height=32,
+            command=self._on_submit
+        )
+        btn_submit.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        btn_skip = ctk.CTkButton(
+            frame_btns,
+            text="スキップ",
+            font=ui_font(size=12),
+            width=90,
+            height=32,
+            fg_color="#444444",
+            hover_color="#555555",
+            command=self._on_skip
+        )
+        btn_skip.pack(side="left", padx=(0, 6 if allow_skip_all else 0))
+
+        if allow_skip_all:
+            btn_skip_all = ctk.CTkButton(
+                frame_btns,
+                text="以降すべてスキップ",
+                font=ui_font(size=11),
+                width=125,
+                height=32,
+                fg_color="#3A3A3A",
+                hover_color="#4A4A4A",
+                command=self._on_skip_all
+            )
+            btn_skip_all.pack(side="left")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_skip)
+        self.grab_set()
+        self.after(50, self.entry_pw.focus_set)
+
+    def _toggle_show(self):
+        self.entry_pw.configure(show="" if self.var_show.get() else "●")
+
+    def _on_submit(self):
+        self.result = {
+            "action": "submit",
+            "password": self.entry_pw.get(),
+            "apply_to_all": self.var_apply_all.get()
+        }
+        self.grab_release()
+        self.destroy()
+
+    def _on_skip(self):
+        self.result = {
+            "action": "skip",
+            "password": "",
+            "apply_to_all": False
+        }
+        self.grab_release()
+        self.destroy()
+
+    def _on_skip_all(self):
+        self.result = {
+            "action": "skip_all",
+            "password": "",
+            "apply_to_all": False
+        }
+        self.grab_release()
+        self.destroy()
+
+
 class FileListItem:
     """スクロールリスト内の各ファイル行コンポーネント"""
     def __init__(self, master, file_path: Path, on_delete_callback, on_toggle_callback):
         self.file_path = file_path
+        self.is_encrypted = is_file_encrypted(file_path)
         self.on_delete_callback = on_delete_callback
         self.on_toggle_callback = on_toggle_callback
 
@@ -412,6 +613,19 @@ class FileListItem:
             anchor="w"
         )
         self.lbl_name.pack(side="left", padx=5, pady=6)
+
+        if self.is_encrypted:
+            self.lbl_enc = ctk.CTkLabel(
+                self.frame,
+                text="🔒 暗号化",
+                font=ui_font(size=11, weight="bold"),
+                text_color="#FFB74D",
+                fg_color="#4A3520",
+                corner_radius=4,
+                padx=6,
+                pady=1
+            )
+            self.lbl_enc.pack(side="left", padx=(2, 4), pady=6)
 
         self.lbl_path = ctk.CTkLabel(
             self.frame,
@@ -514,7 +728,7 @@ class VBAExtractorApp(CTkDnD):
 
         self.lbl_subtitle = ctk.CTkLabel(
             self.frame_header,
-            text="Excel不要 / OLE2バイナリ高速解析 / パスワード暗号化検知 / 日本語文字コード自動判定 / 成果物Zip自動生成",
+            text="Excel不要 / OLE2バイナリ高速解析 / パスワード暗号化ブックの復号抽出 / 日本語文字コード自動判定 / 成果物Zip自動生成",
             font=ui_font(size=12),
             text_color="gray"
         )
@@ -656,22 +870,62 @@ class VBAExtractorApp(CTkDnD):
         )
         self.lbl_col_right.pack(fill="x", padx=14, pady=(12, 6))
 
-        # 保存先設定ボックス
+        # 保存先 & パスワード設定ボックス
         self.frame_output = ctk.CTkFrame(self.frame_right, fg_color="#242424", corner_radius=8)
         self.frame_output.pack(padx=14, pady=(0, 10), fill="x")
 
         self.lbl_output = ctk.CTkLabel(self.frame_output, text="Zip保存先フォルダ:", font=ui_font(size=12, weight="bold"))
-        self.lbl_output.grid(row=0, column=0, columnspan=2, padx=10, pady=(8, 2), sticky="w")
+        self.lbl_output.grid(row=0, column=0, columnspan=3, padx=10, pady=(8, 2), sticky="w")
 
         self.entry_output = ctk.CTkEntry(self.frame_output, font=ui_font(size=12))
         self.entry_output.insert(0, str(self.output_directory))
-        self.entry_output.grid(row=1, column=0, padx=(10, 6), pady=(0, 10), sticky="ew")
+        self.entry_output.grid(row=1, column=0, padx=(10, 6), pady=(0, 8), sticky="ew")
 
         self.btn_change_out = ctk.CTkButton(self.frame_output, text="変更...", width=80, height=28, font=ui_font(size=12), command=self.change_output_directory)
-        self.btn_change_out.grid(row=1, column=1, padx=(0, 6), pady=(0, 10))
+        self.btn_change_out.grid(row=1, column=1, padx=(0, 6), pady=(0, 8))
 
         self.btn_open_out = ctk.CTkButton(self.frame_output, text="保存先を開く", width=95, height=28, font=ui_font(size=12), fg_color="#2E7D32", hover_color="#1B5E20", command=self.open_output_directory)
-        self.btn_open_out.grid(row=1, column=2, padx=(0, 10), pady=(0, 10))
+        self.btn_open_out.grid(row=1, column=2, padx=(0, 10), pady=(0, 8))
+
+        self.lbl_password = ctk.CTkLabel(
+            self.frame_output,
+            text="暗号化解除パスワード (任意・共通):",
+            font=ui_font(size=12, weight="bold")
+        )
+        self.lbl_password.grid(row=2, column=0, columnspan=3, padx=10, pady=(2, 2), sticky="w")
+
+        self.var_show_main_pw = False
+        self.entry_password = ctk.CTkEntry(
+            self.frame_output,
+            font=ui_font(size=12),
+            show="●",
+            placeholder_text="暗号化ブック用パスワード（未入力でも実行時に個別入力できます）"
+        )
+        self.entry_password.grid(row=3, column=0, padx=(10, 6), pady=(0, 10), sticky="ew")
+
+        self.btn_toggle_pw = ctk.CTkButton(
+            self.frame_output,
+            text="表示",
+            width=80,
+            height=28,
+            font=ui_font(size=12),
+            fg_color="#444444",
+            hover_color="#555555",
+            command=self.toggle_main_password_visibility
+        )
+        self.btn_toggle_pw.grid(row=3, column=1, padx=(0, 6), pady=(0, 10))
+
+        self.btn_clear_pw = ctk.CTkButton(
+            self.frame_output,
+            text="クリア",
+            width=95,
+            height=28,
+            font=ui_font(size=12),
+            fg_color="#444444",
+            hover_color="#555555",
+            command=self.clear_main_password
+        )
+        self.btn_clear_pw.grid(row=3, column=2, padx=(0, 10), pady=(0, 10))
 
         self.frame_output.grid_columnconfigure(0, weight=1)
 
@@ -769,6 +1023,7 @@ class VBAExtractorApp(CTkDnD):
     def add_files_to_list(self, paths: List[Path]):
         existing_paths = {item.file_path for item in self.file_items}
         added_count = 0
+        encrypted_added = 0
 
         for p in paths:
             if p not in existing_paths:
@@ -776,9 +1031,12 @@ class VBAExtractorApp(CTkDnD):
                 self.file_items.append(item)
                 existing_paths.add(p)
                 added_count += 1
+                if item.is_encrypted:
+                    encrypted_added += 1
 
         self.update_counts()
-        self.log(f"[リスト追加] {added_count} 件のファイルを登録しました（スキップ/重複: {len(paths) - added_count} 件）")
+        enc_note = f" / 🔒暗号化: {encrypted_added} 件" if encrypted_added > 0 else ""
+        self.log(f"[リスト追加] {added_count} 件のファイルを登録しました（重複スキップ: {len(paths) - added_count} 件{enc_note}）")
 
     def remove_item(self, item: FileListItem):
         if item in self.file_items:
@@ -806,8 +1064,19 @@ class VBAExtractorApp(CTkDnD):
     def update_counts(self):
         total = len(self.file_items)
         selected = sum(1 for item in self.file_items if item.is_selected())
-        self.lbl_list_count.configure(text=f"登録ファイル: {total} 件 (選択中: {selected} 件)")
+        encrypted_sel = sum(1 for item in self.file_items if item.is_selected() and item.is_encrypted)
+        enc_suffix = f" / 🔒{encrypted_sel} 件" if encrypted_sel > 0 else ""
+        self.lbl_list_count.configure(text=f"登録ファイル: {total} 件 (選択中: {selected} 件{enc_suffix})")
         self.btn_run.configure(text=f"選択した {selected} 件のファイルを抽出・解析する")
+
+    def toggle_main_password_visibility(self):
+        self.var_show_main_pw = not self.var_show_main_pw
+        self.entry_password.configure(show="" if self.var_show_main_pw else "●")
+        self.btn_toggle_pw.configure(text="隠す" if self.var_show_main_pw else "表示")
+
+    def clear_main_password(self):
+        self.focus_set()
+        self.entry_password.delete(0, tk.END)
 
     def select_files(self):
         files = filedialog.askopenfilenames(
@@ -862,6 +1131,37 @@ class VBAExtractorApp(CTkDnD):
         self.progress_bar.set(max(0.0, min(1.0, progress)))
         self.lbl_progress_detail.configure(text=detail)
 
+    def prompt_password_from_worker(
+        self,
+        file_name: str,
+        error_message: str = "",
+        allow_skip_all: bool = False
+    ) -> Dict[str, Any]:
+        """ワーカースレッドからスレッドセーフにパスワード入力ダイアログを表示して結果を待機"""
+        done_event = threading.Event()
+        holder: Dict[str, Any] = {
+            "result": {"action": "skip", "password": "", "apply_to_all": False}
+        }
+
+        def _open_dialog():
+            try:
+                dlg = PasswordPromptDialog(
+                    self,
+                    file_name=file_name,
+                    error_message=error_message,
+                    allow_skip_all=allow_skip_all
+                )
+                self.wait_window(dlg)
+                holder["result"] = dlg.result
+            except Exception:
+                holder["result"] = {"action": "skip", "password": "", "apply_to_all": False}
+            finally:
+                done_event.set()
+
+        self.after(0, _open_dialog)
+        done_event.wait()
+        return holder["result"]
+
     # ==========================================
     # 抽出タスク管理
     # ==========================================
@@ -875,6 +1175,7 @@ class VBAExtractorApp(CTkDnD):
         out_str = self.entry_output.get().strip()
         self.output_directory = Path(out_str).resolve()
         self.output_directory.mkdir(parents=True, exist_ok=True)
+        initial_password = self.entry_password.get()
 
         self.btn_run.configure(state="disabled")
         self.btn_add_file.configure(state="disabled")
@@ -882,12 +1183,19 @@ class VBAExtractorApp(CTkDnD):
         self.btn_select_all.configure(state="disabled")
         self.btn_deselect_all.configure(state="disabled")
         self.btn_clear_list.configure(state="disabled")
+        self.entry_password.configure(state="disabled")
+        self.btn_toggle_pw.configure(state="disabled")
+        self.btn_clear_pw.configure(state="disabled")
         self.update_progress_status(0.0, "処理準備中...")
 
-        t = threading.Thread(target=self.run_process_task, args=(selected_targets,), daemon=True)
+        t = threading.Thread(
+            target=self.run_process_task,
+            args=(selected_targets, initial_password),
+            daemon=True
+        )
         t.start()
 
-    def run_process_task(self, target_files: List[Path]):
+    def run_process_task(self, target_files: List[Path], initial_password: str = ""):
         total_files = len(target_files)
         self.log(f"\n--- 抽出処理開始 (対象: {total_files} ファイル) ---")
 
@@ -899,6 +1207,12 @@ class VBAExtractorApp(CTkDnD):
         skipped_count = 0
         error_count = 0
 
+        # バッチ内で共有する候補パスワード（入力済み共通パスワードを先頭に登録）
+        session_passwords: List[str] = []
+        if initial_password != "":
+            session_passwords.append(initial_password)
+        skip_all_encrypted = False
+
         try:
             for idx, target_file in enumerate(target_files, start=1):
                 base_progress = (idx - 1) / total_files * 0.8
@@ -906,12 +1220,95 @@ class VBAExtractorApp(CTkDnD):
                 self.update_progress_status(base_progress, f"[{idx}/{total_files}] 解析準備: {target_file.name}")
                 self.log(f"\n[{idx}/{total_files}] 解析中: {target_file.name}")
 
-                # 1. 暗号化・パスワード保護の事前検知
+                decrypted_bytes: Optional[bytes] = None
+
+                # 1. 暗号化・パスワード保護の検知とメモリ上での復号処理
                 if is_file_encrypted(target_file):
-                    self.log(f"  [🔒 パスワード保護] '{target_file.name}' は暗号化されています。安全のためスキップします。")
-                    self.update_progress_status(base_progress + file_slot, f"[{idx}/{total_files}] スキップ (暗号化): {target_file.name}")
-                    skipped_count += 1
-                    continue
+                    self.update_progress_status(base_progress, f"[{idx}/{total_files}] 暗号化を解除中: {target_file.name}")
+
+                    # 登録済みパスワードおよびExcel内部標準キーを順番に試行
+                    candidate_passwords = list(session_passwords)
+                    if VELVET_SWEATSHOP_PASSWORD not in candidate_passwords:
+                        candidate_passwords.append(VELVET_SWEATSHOP_PASSWORD)
+
+                    decryption_fatal_error = False
+                    for cand_pw in candidate_passwords:
+                        try:
+                            decrypted_bytes = decrypt_office_file(target_file, cand_pw)
+                            if cand_pw == VELVET_SWEATSHOP_PASSWORD and cand_pw not in session_passwords:
+                                self.log(f"  [🔓 自動復号] '{target_file.name}' をExcel標準保護キーで復号しました。")
+                            else:
+                                self.log(f"  [🔓 復号成功] '{target_file.name}' のパスワード保護を解除しました（メモリ上復号）。")
+                            break
+                        except InvalidKeyError:
+                            continue
+                        except Exception as dec_err:
+                            self.log(f"  [エラー] '{target_file.name}' の復号処理に失敗しました: {dec_err}")
+                            error_count += 1
+                            decryption_fatal_error = True
+                            break
+
+                    if decryption_fatal_error:
+                        self.update_progress_status(base_progress + file_slot, f"[{idx}/{total_files}] 復号エラー: {target_file.name}")
+                        continue
+
+                    # 既存候補で解除できなかった場合、対話ダイアログで入力受付
+                    if decrypted_bytes is None:
+                        if skip_all_encrypted:
+                            self.log(f"  [🔒 スキップ] '{target_file.name}' (以降すべてスキップ指定により除外)")
+                            self.update_progress_status(base_progress + file_slot, f"[{idx}/{total_files}] スキップ (暗号化): {target_file.name}")
+                            skipped_count += 1
+                            continue
+
+                        has_more_files = idx < total_files
+                        prompt_err = (
+                            "共通パスワードでは解除できませんでした。このファイル用のパスワードを入力してください。"
+                            if initial_password != ""
+                            else ""
+                        )
+
+                        while decrypted_bytes is None:
+                            self.update_progress_status(base_progress, f"[{idx}/{total_files}] パスワード入力待機中: {target_file.name}")
+                            prompt_res = self.prompt_password_from_worker(
+                                file_name=target_file.name,
+                                error_message=prompt_err,
+                                allow_skip_all=has_more_files
+                            )
+                            action = prompt_res.get("action", "skip")
+
+                            if action == "skip_all":
+                                skip_all_encrypted = True
+                                self.log(f"  [🔒 スキップ] '{target_file.name}' および以降の未解除暗号化ファイルをスキップします。")
+                                skipped_count += 1
+                                break
+                            if action != "submit":
+                                self.log(f"  [🔒 スキップ] '{target_file.name}' のパスワード解除がスキップされました。")
+                                skipped_count += 1
+                                break
+
+                            entered_pw = prompt_res.get("password", "")
+                            if entered_pw == "":
+                                prompt_err = "パスワードが空欄です。パスワードを入力するか「スキップ」を選択してください。"
+                                continue
+
+                            self.update_progress_status(base_progress, f"[{idx}/{total_files}] パスワード検証中: {target_file.name}")
+                            try:
+                                decrypted_bytes = decrypt_office_file(target_file, entered_pw)
+                                if prompt_res.get("apply_to_all", False) and entered_pw not in session_passwords:
+                                    session_passwords.append(entered_pw)
+                                self.log(f"  [🔓 復号成功] '{target_file.name}' のパスワード保護を解除しました（メモリ上復号）。")
+                            except InvalidKeyError:
+                                self.log(f"  [⚠ パスワード不一致] '{target_file.name}' のパスワードが正しくありません。")
+                                prompt_err = "パスワードが正しくありません。もう一度入力してください。"
+                            except Exception as dec_err:
+                                self.log(f"  [エラー] '{target_file.name}' の復号処理に失敗しました: {dec_err}")
+                                error_count += 1
+                                decryption_fatal_error = True
+                                break
+
+                        if decryption_fatal_error or decrypted_bytes is None:
+                            self.update_progress_status(base_progress + file_slot, f"[{idx}/{total_files}] スキップ (暗号化): {target_file.name}")
+                            continue
 
                 try:
                     res = self.extract_single_file(
@@ -920,7 +1317,8 @@ class VBAExtractorApp(CTkDnD):
                         progress_callback=lambda p_ratio, sub_msg: self.update_progress_status(
                             base_progress + (file_slot * p_ratio),
                             f"[{idx}/{total_files}] {target_file.name}: {sub_msg}"
-                        )
+                        ),
+                        decrypted_bytes=decrypted_bytes
                     )
                     if res:
                         success_count += 1
@@ -978,8 +1376,11 @@ class VBAExtractorApp(CTkDnD):
         self.btn_select_all.configure(state="normal")
         self.btn_deselect_all.configure(state="normal")
         self.btn_clear_list.configure(state="normal")
+        self.entry_password.configure(state="normal")
+        self.btn_toggle_pw.configure(state="normal")
+        self.btn_clear_pw.configure(state="normal")
 
-        msg_body = f"抽出処理が完了しました。\n\n・成功: {success_cnt} 件\n・スキップ（暗号化等）: {skip_cnt} 件\n・エラー: {err_cnt} 件\n"
+        msg_body = f"抽出処理が完了しました。\n\n・成功: {success_cnt} 件\n・スキップ（マクロなし・未解除等）: {skip_cnt} 件\n・エラー: {err_cnt} 件\n"
         if self.last_generated_zip and self.last_generated_zip.exists():
             msg_body += f"\n保存先Zip: {self.last_generated_zip.name}\nフォルダ: {self.output_directory}\n\n「保存先を開く」ボタンから確認できます。"
         else:
@@ -987,8 +1388,14 @@ class VBAExtractorApp(CTkDnD):
 
         messagebox.showinfo("処理完了", msg_body)
 
-    def extract_single_file(self, target_file: Path, base_dir: Path, progress_callback=None) -> bool:
-        """単一ファイルの解析・抽出（高速化＆高精度文字判定）"""
+    def extract_single_file(
+        self,
+        target_file: Path,
+        base_dir: Path,
+        progress_callback=None,
+        decrypted_bytes: Optional[bytes] = None
+    ) -> bool:
+        """単一ファイルの解析・抽出（暗号化復号済みバイト列対応・高速化＆高精度文字判定）"""
         if progress_callback:
             progress_callback(0.1, "VBAコンテナ読み込み中...")
 
@@ -998,29 +1405,54 @@ class VBAExtractorApp(CTkDnD):
         is_legacy_xls = target_file.suffix.lower() == ".xls"
         vba_bin_path = project_dir / "vbaProject.bin"
 
-        if is_legacy_xls:
-            # .xls は直接 OLE2 コンテナとして扱う
-            source_for_olevba = str(target_file)
-        else:
-            # .xlsm / .xlsb は ZIP コンテナから vbaProject.bin を抽出
-            vba_bin_data = extract_vba_bin_from_zip(target_file)
-            if vba_bin_data is None:
-                self.log("  [スキップ] 有効なVBAプロジェクト（vbaProject.bin）が見つかりません。")
-                return False
-            with open(vba_bin_path, "wb") as f:
-                f.write(vba_bin_data)
-            source_for_olevba = str(vba_bin_path)
-
         ole = None
         vba_parser = None
         try:
-            try:
-                ole = olefile.OleFileIO(source_for_olevba)
-            except Exception as e:
-                self.log(f"  [エラー] OLE2コンテナ読み込み失敗: {e}")
-                return False
-
-            vba_parser = VBA_Parser(filename=source_for_olevba)
+            if decrypted_bytes is not None:
+                # 復号済みデータが ZIP (OOXML: .xlsm / .xlsb) か OLE2 (.xls) かを自動判別
+                if zipfile.is_zipfile(io.BytesIO(decrypted_bytes)):
+                    vba_bin_data = extract_vba_bin_from_zip(decrypted_bytes)
+                    if vba_bin_data is None:
+                        self.log("  [スキップ] 有効なVBAプロジェクト（vbaProject.bin）が見つかりません。")
+                        return False
+                    with open(vba_bin_path, "wb") as f:
+                        f.write(vba_bin_data)
+                    try:
+                        ole = olefile.OleFileIO(str(vba_bin_path))
+                    except Exception as e:
+                        self.log(f"  [エラー] OLE2コンテナ読み込み失敗: {e}")
+                        return False
+                    vba_parser = VBA_Parser(filename=str(vba_bin_path))
+                else:
+                    # 旧形式 .xls は復号済みブック本体をディスクに残さずメモリ上で直接解析
+                    try:
+                        ole = olefile.OleFileIO(decrypted_bytes)
+                    except Exception as e:
+                        self.log(f"  [エラー] 復号済みOLE2コンテナ読み込み失敗: {e}")
+                        return False
+                    vba_parser = VBA_Parser(filename=target_file.name, data=decrypted_bytes)
+            elif is_legacy_xls:
+                # 非暗号化 .xls は直接 OLE2 コンテナとして扱う
+                try:
+                    ole = olefile.OleFileIO(str(target_file))
+                except Exception as e:
+                    self.log(f"  [エラー] OLE2コンテナ読み込み失敗: {e}")
+                    return False
+                vba_parser = VBA_Parser(filename=str(target_file))
+            else:
+                # 非暗号化 .xlsm / .xlsb は ZIP コンテナから vbaProject.bin を抽出
+                vba_bin_data = extract_vba_bin_from_zip(target_file)
+                if vba_bin_data is None:
+                    self.log("  [スキップ] 有効なVBAプロジェクト（vbaProject.bin）が見つかりません。")
+                    return False
+                with open(vba_bin_path, "wb") as f:
+                    f.write(vba_bin_data)
+                try:
+                    ole = olefile.OleFileIO(str(vba_bin_path))
+                except Exception as e:
+                    self.log(f"  [エラー] OLE2コンテナ読み込み失敗: {e}")
+                    return False
+                vba_parser = VBA_Parser(filename=str(vba_bin_path))
             if not vba_parser.detect_vba_macros():
                 self.log("  [スキップ] VBAマクロが検出されませんでした。")
                 return False
@@ -1133,6 +1565,7 @@ class VBAExtractorApp(CTkDnD):
             metadata_path = project_dir / "プロジェクト構成情報.json"
             full_manifest = {
                 "source_file": target_file.name,
+                "was_encrypted": decrypted_bytes is not None,
                 "components": components,
                 "forms_analysis": forms_metadata
             }
@@ -1142,6 +1575,7 @@ class VBAExtractorApp(CTkDnD):
             # Markdownサマリーの生成 (テーブル形式・MD022/MD032完全準拠)
             summary_md_path = project_dir / "抽出サマリー.md"
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            enc_status_str = "パスワード保護解除済み（メモリ上復号）" if decrypted_bytes is not None else "なし"
 
             total_components = sum(len(items) for items in components.values())
             breakdown_parts = [
@@ -1161,6 +1595,7 @@ class VBAExtractorApp(CTkDnD):
             md_lines.append("| 項目 | 内容 |")
             md_lines.append("| :--- | :--- |")
             md_lines.append(f"| 対象ファイル | `{target_file.name}` |")
+            md_lines.append(f"| 暗号化保護 | {enc_status_str} |")
             md_lines.append(f"| 抽出日時 | {now_str} |")
             md_lines.append(f"| 検出コンポーネント総数 | {total_components} 件 |")
             md_lines.append(f"| 内訳 | {breakdown_str} |")
